@@ -14,6 +14,9 @@ status_nanops = ['ready', 'heater', 'pump', 'bypass', 'active_sample', 'sampling
 status_mini = ['ready', 'pump', 'flush', 'bypass', 'active_sample', 'sampling_time']
 status_spafis = ['ready', 'pump', 'common_pump', 'active_sample', 'sampling_time']
 
+# Longest accepted TCP command in bytes, not counting the newline that ends it.
+max_command_length = 4096
+
 class Broadcast_listener():
     def __init__(self, broadcast_port=tpcomm_default_broadcast_port, logfunc=None):
         if not logfunc:
@@ -227,6 +230,7 @@ class Controlserver():
         self.cserver.settimeout(self.ltimeout)
         message = f'{self.name} {self.listen_port}'.encode('utf-8')
         self.cserver.listen(1)
+        self.log(f'[{self.name}] Listening for commands on port {self.listen_port}')
         while not self.kill:
             self.bserver.sendto(
                 message,
@@ -278,6 +282,10 @@ class Controlserver():
 
         while b'\n' in command_buffer:
             command_line, command_buffer = command_buffer.split(b'\n', 1)
+            if len(command_line) > max_command_length:
+                raise ValueError(
+                    f'command exceeds maximum length of {max_command_length} bytes'
+                )
             if not command_line.strip():
                 continue
             command = command_line.decode('utf-8')
@@ -289,8 +297,10 @@ class Controlserver():
             if command:
                 commands.append(command)
 
-        if len(command_buffer) > 4096:
-            raise ValueError('command exceeds maximum length of 4096 bytes')
+        if len(command_buffer) > max_command_length:
+            raise ValueError(
+                f'command exceeds maximum length of {max_command_length} bytes'
+            )
 
         return command_buffer, commands
 

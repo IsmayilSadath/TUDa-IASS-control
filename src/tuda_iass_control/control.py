@@ -223,7 +223,7 @@ class controlgui():
             self.nanostop['state'] = 'normal'
             self.nanostart['state'] = 'disabled'
             self.nanostart.config(bg=self.col_run)
-            self.nanoreset['state'] = 'normal'
+            self.nanoreset['state'] = 'disabled'
         elif which == 'inactive':
             self.nanostop['state'] = 'disabled'
             self.nanostop.config(bg=self.col_bg)
@@ -308,7 +308,7 @@ class controlgui():
             self.ministop['state'] = 'normal'
             self.ministart['state'] = 'disabled'
             self.ministart.config(bg=self.col_run)
-            self.minireset['state'] = 'normal'
+            self.minireset['state'] = 'disabled'
         elif which == 'inactive':
             self.ministop['state'] = 'disabled'
             self.ministop.config(bg=self.col_bg)
@@ -366,7 +366,7 @@ class controlgui():
             self.spafisstop['state'] = 'normal'
             self.spafisstart['state'] = 'disabled'
             self.spafisstart.config(bg=self.col_run)
-            self.spafisreset['state'] = 'normal'
+            self.spafisreset['state'] = 'disabled'
         elif which == 'inactive':
             self.spafisstop['state'] = 'disabled'
             self.spafisstop.config(bg=self.col_bg)

@@ -9,6 +9,9 @@ raspberry_pis:
     # key_filename: "~/.ssh/id_ed25519"
     # known_hosts_file: "~/.ssh/known_hosts"
     # password_env: "TUDA_NANOPS_SSH_PASSWORD"
+    # data_dir: "/home/replace_with_nanops_user/tuda_iass_data"
+    # max_heater_seconds: replace_with_tested_limit
+    # max_temperature: replace_with_tested_limit_in_celsius
 
   MultiMINI8:
     host: "192.0.2.11"
@@ -17,6 +20,7 @@ raspberry_pis:
     # key_filename: "~/.ssh/id_ed25519"
     # known_hosts_file: "~/.ssh/known_hosts"
     # password_env: "TUDA_MULTIMINI_SSH_PASSWORD"
+    # data_dir: "/home/replace_with_multimini_user/tuda_iass_data"
 
   SPAFiS:
     host: "192.0.2.12"
@@ -25,3 +29,4 @@ raspberry_pis:
     # key_filename: "~/.ssh/id_ed25519"
     # known_hosts_file: "~/.ssh/known_hosts"
     # password_env: "TUDA_SPAFIS_SSH_PASSWORD"
+    # data_dir: "/home/replace_with_spafis_user/tuda_iass_data"

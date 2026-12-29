@@ -6,4 +6,4 @@ Run the regression suite from the repository root:
 python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The tests load selected production classes with mocks and do not initialize Raspberry Pi GPIO pins.
+`test_regressions.py` loads selected production classes with mocks. `test_server_processes.py` runs the complete server programs with the stand-in modules in `fakes`; it is skipped on Windows. Neither initializes Raspberry Pi GPIO pins.

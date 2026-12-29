@@ -25,6 +25,9 @@ def load_module(module_name, path):
     return module
 
 
+server_runtime = load_module("server_runtime_under_test", SOURCE_DIR / "server_runtime.py")
+
+
 def load_class(filename, class_name):
     path = SOURCE_DIR / filename
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -40,6 +43,8 @@ def load_class(filename, class_name):
         "sys": sys,
         "threading": threading,
         "time": time,
+        "find_legacy_state": server_runtime.find_legacy_state,
+        "write_state_atomic": server_runtime.write_state_atomic,
     }
     class_module = ast.Module(body=[class_node], type_ignores=[])
     exec(compile(class_module, str(path), "exec"), namespace)
@@ -521,7 +526,7 @@ class RegressionTests(unittest.TestCase):
         self.assertTrue(any("[SPAFiS pressure]" in message for message in messages))
         self.assertTrue(any("value=12.5" in message for message in messages))
 
-    def test_spafis_pressure_failure_does_not_consume_sample(self):
+    def test_spafis_pressure_failure_marks_exposed_filter_as_used(self):
         server_class, _ = self.server_classes["spafisserver.py"]
 
         class FailedPressureReader:
@@ -545,9 +550,242 @@ class RegressionTests(unittest.TestCase):
         server.write_statefile = lambda *args, **kwargs: None
 
         self.assertFalse(server.sample(0))
-        self.assertEqual(server.last_sample, -1)
+        self.assertEqual(server.last_sample, 0)
         self.assertEqual(server.pump[0], 0)
         self.assertEqual(server.common_pump, 0)
+
+    def test_tcp_length_limit_applies_to_complete_and_partial_commands(self):
+        extract = self.tpcomm.Controlserver.extract_commands
+        limit = self.tpcomm.max_command_length
+        self.assertEqual(limit, 4096)
+
+        def receive(data):
+            buffer, received = b"", []
+            for start in range(0, len(data), 1024):
+                buffer, commands = extract(buffer, data[start:start + 1024])
+                received += commands
+            return buffer, received
+
+        for length in (limit - 1, limit):
+            buffer, received = receive(b"A" * length + b"\n")
+            self.assertEqual((buffer, [len(c) for c in received]), (b"", [length]))
+        for data in (
+            b"A" * (limit + 1) + b"\n",
+            b"A" * 5000 + b"\n",
+            b" " * 5000 + b"\n",
+            b"A" * 5000,
+        ):
+            with self.assertRaises(ValueError):
+                receive(data)
+
+        # The limit is per command: many short ones may arrive together.
+        buffer, commands = extract(b"", b"NEXT\n" * 2000)
+        self.assertEqual((buffer, len(commands)), (b"", 2000))
+
+    def make_server(self, filename, folder, **attributes):
+        """Build a server object with a real state file and fake outputs."""
+        server_class, _ = self.server_classes[filename]
+        server = server_class.__new__(server_class)
+        maxsample = 8 if filename == "miniserver.py" else 6
+        server.messages = []
+        values = {
+            "maxsample": maxsample,
+            "statefile": str(Path(folder) / "state.dat"),
+            "sample_lock": threading.Lock(),
+            "sampling": False,
+            "stop": False,
+            "active_sample": -1,
+            "last_sample": -1,
+            "ready": 1,
+            "pump": [0] * maxsample,
+            "heater": [0] * maxsample,
+            "common_pump": 0,
+            "flush": 0,
+            "bypass": 0,
+            "sampling_time": [0.0] * maxsample,
+            "pumpcontrol": FakeSwitchController(),
+            "heatercontrol": FakeSwitchController(),
+            "log": server.messages.append,
+        }
+        for name, value in {**values, **attributes}.items():
+            setattr(server, name, value)
+        return server
+
+    def test_damaged_or_misplaced_state_blocks_sampling_until_reset(self):
+        for filename in self.server_classes:
+            for case in ("damaged", "misplaced"):
+                with self.subTest(filename=filename, case=case), \
+                        TemporaryDirectory() as folder, TemporaryDirectory() as other:
+                    server = self.make_server(
+                        filename, folder, temp_reader=mock.Mock()
+                    )
+                    statefile = Path(server.statefile)
+                    if case == "damaged":
+                        statefile.write_text("1.0,2.0", encoding="utf-8")
+                        server.load_state()
+                    else:
+                        (Path(other) / "state.dat").write_text("x", encoding="utf-8")
+                        with mock.patch.object(
+                            server_runtime.os, "getcwd", return_value=other
+                        ):
+                            server.load_state()
+                    self.assertIsNotNone(server.state_error)
+                    self.assertEqual(server.ready, 4)
+                    self.assertFalse(server.sample(0))
+                    self.assertNotIn(True, [on for _, on in server.pumpcontrol.calls])
+
+                    # Shutting down must not replace the file and lift the block.
+                    server.shutdown()
+                    self.assertEqual(statefile.is_file(), case == "damaged")
+                    if case == "damaged":
+                        self.assertEqual(
+                            statefile.read_text(encoding="utf-8"), "1.0,2.0"
+                        )
+
+                    server.reset()
+                    self.assertIsNone(server.state_error)
+                    self.assertEqual(server.ready, 1)
+                    self.assertTrue(statefile.is_file())
+                    self.assertEqual(
+                        Path(f"{statefile}.bak").is_file(), case == "damaged"
+                    )
+
+    def test_reset_is_refused_during_sampling(self):
+        for filename in self.server_classes:
+            with self.subTest(filename=filename), TemporaryDirectory() as folder:
+                server = self.make_server(
+                    filename, folder, sampling=True, active_sample=3, last_sample=2,
+                    sampling_time=[5.0] * 8,
+                )
+                self.assertFalse(server.reset("RESET"))
+                self.assertFalse(server.stop)
+                self.assertEqual((server.active_sample, server.last_sample), (3, 2))
+                self.assertEqual(server.sampling_time, [5.0] * 8)
+
+                server.sampling = False
+                self.assertTrue(server.reset("RESET"))
+                self.assertEqual(server.last_sample, -1)
+
+    def test_shutdown_keeps_progress_and_switches_everything_off(self):
+        for filename in self.server_classes:
+            with self.subTest(filename=filename), TemporaryDirectory() as folder:
+                server = self.make_server(
+                    filename, folder, last_sample=2, temp_reader=mock.Mock()
+                )
+                server.shutdown()
+                self.assertIn((-1, False), server.pumpcontrol.calls)
+                if filename == "nanoserver.py":
+                    self.assertIn((-1, False), server.heatercontrol.calls)
+                self.assertFalse(server.sample(3))
+
+                restarted = self.make_server(filename, folder)
+                restarted.load_state()
+                self.assertEqual(restarted.last_sample, 2)
+
+    def test_failed_start_leaves_same_position_in_memory_and_file(self):
+        class FailedSampleOutput(FakeSwitchController):
+            def switch(self, number=-1, on=False):
+                super().switch(number, on)
+                return 3 if on and number == 1 else 0
+
+        for filename in ("miniserver.py", "spafisserver.py"):
+            with self.subTest(filename=filename), TemporaryDirectory() as folder:
+                server = self.make_server(
+                    filename, folder, pumpcontrol=FailedSampleOutput()
+                )
+                if filename == "miniserver.py":
+                    server.timepassed = lambda timer, since=0: True
+                self.assertFalse(server.sample(0))
+                self.assertEqual(server.last_sample, -1)
+                restarted = self.make_server(filename, folder)
+                restarted.load_state()
+                self.assertEqual(restarted.last_sample, -1)
+
+    def run_nanops_sample(self, folder, seconds, **attributes):
+        """Run a NanoPS sample on a clock that advances one second per sleep."""
+        _, namespace = self.server_classes["nanoserver.py"]
+        clock = types.SimpleNamespace(now=0.0)
+
+        def sleep(duration):
+            clock.now += duration
+            if clock.now >= seconds:
+                server.stop = True
+
+        fake_time = types.SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)
+        server = self.make_server("nanoserver.py", folder, **attributes)
+        with mock.patch.dict(namespace, {"time": fake_time}):
+            result = server.sample(0)
+        return server, result, clock.now
+
+    def test_nanops_heater_limits_end_the_sample(self):
+        with TemporaryDirectory() as folder:
+            server, result, _ = self.run_nanops_sample(folder, 300)
+            self.assertTrue(result)
+
+            server, result, ended = self.run_nanops_sample(
+                folder, 300, max_heater_seconds=60
+            )
+            self.assertFalse(result)
+            self.assertLess(ended, 80)
+            self.assertEqual(server.heater, [0] * 6)
+            self.assertEqual(server.last_sample, 0)
+            self.assertTrue(any("heater time limit" in m for m in server.messages))
+
+            for temperature, text in ((95.0, "temperature limit"), (None, "no recent")):
+                server, result, _ = self.run_nanops_sample(
+                    folder,
+                    300,
+                    max_temperature=90,
+                    temp_reader=mock.Mock(highest=lambda: temperature),
+                )
+                self.assertFalse(result)
+                self.assertEqual(server.heater, [0] * 6)
+                self.assertTrue(any(text in m for m in server.messages))
+
+    def test_nanops_cleanup_starts_with_heater_and_reports_failure(self):
+        events = []
+
+        class Recorder:
+            def __init__(self, kind, off_result=0):
+                self.kind = kind
+                self.off_result = off_result
+
+            def switch(self, number=-1, on=False):
+                events.append((self.kind, number, on))
+                return 0 if on else self.off_result
+
+        with TemporaryDirectory() as folder:
+            server, _, _ = self.run_nanops_sample(
+                folder,
+                60,
+                pumpcontrol=Recorder("pump"),
+                heatercontrol=Recorder("heater", off_result=4),
+            )
+        self.assertEqual(
+            events[-3:], [("heater", 0, False), ("pump", 0, False), ("pump", 6, False)]
+        )
+        self.assertEqual(server.heater[0], 1)
+        self.assertTrue(any("Could not switch off heater 1" in m for m in server.messages))
+
+    def test_data_directory_must_be_absolute(self):
+        with self.assertRaises(SystemExit):
+            server_runtime.prepare_data_dir("relative/folder")
+        with TemporaryDirectory() as folder:
+            wanted = os.path.join(folder, "new")
+            self.assertEqual(server_runtime.prepare_data_dir(wanted), wanted)
+            with mock.patch.dict(os.environ, {server_runtime.DATA_DIR_ENV: wanted}):
+                self.assertEqual(server_runtime.prepare_data_dir(), wanted)
+        self.assertTrue(os.path.isabs(server_runtime.DEFAULT_DATA_DIR))
+
+    def test_launcher_passes_options_and_uses_server_ready_marker(self):
+        launcher = self.ssh_launcher
+        self.assertEqual(launcher.READY_MARKER, server_runtime.READY_MARKER)
+        self.assertEqual(launcher.server_arguments({"host": "x"}), "")
+        self.assertEqual(
+            launcher.server_arguments({"data_dir": "/a b", "max_temperature": 90}),
+            " --data-dir '/a b' --max-temperature 90",
+        )
+        self.assertNotIn("KILL", launcher.stop_command("/x/nanoserver.py"))
 
     def test_ssh_client_uses_reject_policy_and_known_hosts(self):
         class FakeSSHClient:

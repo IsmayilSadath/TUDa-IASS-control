@@ -19,9 +19,11 @@ config/config.yaml
 # Runtime output
 logs/
 runtime/
+src/tuda_iass_control/data/
 *.log
 *state.dat
 *state.dat.tmp
+*state.dat.bak
 
 # Editors and operating systems
 .DS_Store

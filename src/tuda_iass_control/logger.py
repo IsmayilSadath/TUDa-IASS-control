@@ -51,6 +51,7 @@ class Logger(threading.Thread):
             time.sleep(1)
 
     def reset(self, logfile=None, logpath=''):
+        self.logpath = logpath
         if logfile is None:
             self.wlog = print
         else:
@@ -88,7 +89,7 @@ class Logger(threading.Thread):
         with self.lock:
             self.wait = True
             if not self.to_file(self.messagelist):
-                self.reset(True)
+                self.reset(True, self.logpath)
                 self.to_file(self.messagelist)
             self.messagelist = []
             self.wait = False
