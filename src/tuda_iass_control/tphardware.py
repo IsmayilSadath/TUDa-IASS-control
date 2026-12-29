@@ -63,13 +63,16 @@ class pump_controller():
                     return 2  # too many pumps running
             elif on in [0, False]:
                 if pno < 0:
-                    try:
-                        for pump in self.pump_config:
+                    failed = False
+                    for pump in self.pump_config:  # one failure must not leave the rest on
+                        try:
                             GPIO.output(self.pump_config[pump], GPIO.LOW)
                             self.pump_status[pump] = 0
                             self.log(f'[Pump control] INFO: switch off pump {pump}')
-                    except Exception as e:
-                        self.log(f'[Pump control] ERROR: Exception {e} at pump {pump}')
+                        except Exception as e:
+                            self.log(f'[Pump control] ERROR: Exception {e} at pump {pump}')
+                            failed = True
+                    if failed:
                         return 5  # could not switch all pumps 'off'
                 else:
                     try:
@@ -184,6 +187,7 @@ class temperature_reader():
         self.temperature = []
         self.read_interval = interval
         self.stop_temp = False
+        self.last_valid = None  # monotonic time of the last valid reading
         self.lock = threading.Lock()
         for temp in self.temp_config:
             self.sensor.append(MAX31865(self.spi,
@@ -196,14 +200,28 @@ class temperature_reader():
         while not self.stop_temp:
             ts = []
             for temp in self.temp_config:
-                ts.append(self.sensor[temp].temperature)
+                try:
+                    ts.append(self.sensor[temp].temperature)
+                except Exception as e:  # keep reading, and never repeat an old value
+                    self.log(f'[Temperature] ERROR: Exception {e} at channel {temp}')
+                    ts.append(float('NaN'))
             with self.lock:
                 self.temperature = ts
+                if any(math.isfinite(value) for value in ts):
+                    self.last_valid = time.monotonic()
             self.log(', '.join(map(str, self.temperature)))
             time.sleep(self.read_interval)
 
     def stop(self):
         self.stop_temp = True
+
+    def highest(self, max_age=10):
+        """Return the highest valid temperature, or None if there is no recent one."""
+        with self.lock:
+            if self.last_valid is None or time.monotonic() - self.last_valid > max_age:
+                return None
+            valid = [value for value in self.temperature if math.isfinite(value)]
+            return max(valid) if valid else None
 
     def read(self, tno=-1):
         with self.lock:

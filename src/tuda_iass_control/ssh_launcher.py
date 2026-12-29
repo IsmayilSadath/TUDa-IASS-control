@@ -19,8 +19,8 @@ Do not commit config/config.yaml to GitHub.
 
 import logging
 import os
+import re
 import shlex
-import time
 from pathlib import Path
 from typing import Dict, Any, Optional
 
@@ -41,6 +41,11 @@ except ImportError as exc:
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
 EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config" / "config.example.yaml"
+
+# Printed by each server once it can accept commands (see server_runtime.py).
+READY_MARKER = "TUDa-IASS server ready"
+START_TIMEOUT = 40  # seconds; a Raspberry Pi Zero needs time to import the libraries
+STOP_TIMEOUT = 15  # seconds; the server needs time to switch its outputs off
 
 LOG_DIR = PROJECT_ROOT / "logs"
 LOG_DIR.mkdir(exist_ok=True)
@@ -219,99 +224,194 @@ def check_script_permissions(ssh: paramiko.SSHClient, script: str) -> bool:
     return True
 
 
-def initialize_pi(instrument_name: str, pi_info: Dict[str, Any]) -> None:
+def server_arguments(pi_info: Dict[str, Any]) -> str:
     """
-    Start the instrument-specific server script on the Raspberry Pi.
+    Build the server options that are set for an instrument in config.yaml.
+    """
+    options = {
+        "data_dir": "--data-dir",
+        "max_heater_seconds": "--max-heater-seconds",
+        "max_temperature": "--max-temperature",
+    }
+    return "".join(
+        f" {option} {shlex.quote(str(pi_info[key]))}"
+        for key, option in options.items()
+        if pi_info.get(key) is not None
+    )
+
+
+def process_pattern(script: str) -> str:
+    """
+    Return a pkill/pgrep pattern for a server script.
+
+    The first letter is put in brackets so that the pattern does not match the
+    remote shell whose own command line contains it.
+    """
+    name = Path(script).name
+    return f"[{name[0]}]{re.escape(name[1:])}"
+
+
+def run_remote(ssh: paramiko.SSHClient, command: str) -> str:
+    """
+    Run a command and return its output, including error output.
+    """
+    stdin, stdout, stderr = ssh.exec_command(command)
+    output = stdout.read().decode().strip()
+    error = stderr.read().decode().strip()
+    return "\n".join(part for part in (output, error) if part)
+
+
+def start_command(script: str, arguments: str, remote_log: str) -> str:
+    """
+    Build the command that starts a server and waits until it is ready or ends.
+    """
+    log = shlex.quote(remote_log)
+    return (
+        f": > {log}; "
+        f"nohup python3 {shlex.quote(script)}{arguments} >> {log} 2>&1 < /dev/null & "
+        f"pid=$!; i=0; "
+        f"while [ $i -lt {START_TIMEOUT} ]; do "
+        f"if grep -q {shlex.quote(READY_MARKER)} {log}; "
+        f"then echo \"READY PID $pid\"; cat {log}; exit 0; fi; "
+        f"if ! kill -0 $pid 2>/dev/null; "
+        f"then echo \"ENDED\"; tail -n 5 {log}; exit 0; fi; "
+        f"i=$((i+1)); sleep 1; done; "
+        f"echo \"NOT CONFIRMED PID $pid\"; tail -n 5 {log}"
+    )
+
+
+def stop_command(script: str) -> str:
+    """
+    Build the command that stops a server and waits until it has ended.
+
+    Only SIGTERM is sent. Forcing the server to end with SIGKILL would skip its
+    cleanup and could leave pumps, valves, or a heater on.
+    """
+    pattern = shlex.quote(process_pattern(script))
+    return (
+        f"pkill -TERM -f {pattern} || {{ echo \"NOT RUNNING\"; exit 0; }}; i=0; "
+        f"while [ $i -lt {STOP_TIMEOUT} ]; do "
+        f"pgrep -f {pattern} > /dev/null || {{ echo \"STOPPED\"; exit 0; }}; "
+        f"i=$((i+1)); sleep 1; done; echo \"STILL RUNNING\""
+    )
+
+
+def initialize_pi(instrument_name: str, pi_info: Dict[str, Any]) -> bool:
+    """
+    Start the instrument-specific server and confirm that it became ready.
     """
     script = pi_info.get("script")
 
     if not script:
         logger.error("Missing script path for %s in configuration.", instrument_name)
-        return
+        return False
 
     ssh = create_ssh_client(instrument_name, pi_info)
     if ssh is None:
-        return
+        return False
 
     try:
         if not check_script_permissions(ssh, script):
-            return
+            return False
 
-        quoted_script = shlex.quote(script)
         remote_log = f"/tmp/{instrument_name.lower()}_server.log"
-
-        command = (
-            f"nohup python3 {quoted_script} "
-            f"> {shlex.quote(remote_log)} 2>&1 & echo $!"
+        output = run_remote(
+            ssh, start_command(script, server_arguments(pi_info), remote_log)
         )
+        if output.startswith("READY"):
+            logger.info("Started %s server: %s", instrument_name, output)
+            return True
 
-        stdin, stdout, stderr = ssh.exec_command(command)
-
-        process_id = stdout.read().decode().strip()
-        error = stderr.read().decode().strip()
-
-        if error:
-            logger.error("Error starting %s server: %s", instrument_name, error)
-        else:
-            logger.info(
-                "Started %s server with PID %s. Remote log: %s",
-                instrument_name,
-                process_id,
-                remote_log,
-            )
-
+        logger.error(
+            "%s server did not become ready. Remote log: %s. %s",
+            instrument_name,
+            remote_log,
+            output,
+        )
     except Exception as exc:
         logger.error("Failed to initialize %s: %s", instrument_name, exc)
     finally:
         ssh.close()
         logger.info("SSH connection closed for %s", instrument_name)
+    return False
 
 
-def stop_pi(instrument_name: str, pi_info: Dict[str, Any]) -> None:
+def stop_pi(instrument_name: str, pi_info: Dict[str, Any]) -> bool:
     """
-    Stop the instrument-specific server script on the Raspberry Pi.
+    Stop the instrument-specific server and confirm that it has ended.
     """
     script = pi_info.get("script")
 
     if not script:
         logger.error("Missing script path for %s in configuration.", instrument_name)
-        return
+        return False
 
     ssh = create_ssh_client(instrument_name, pi_info)
     if ssh is None:
-        return
+        return False
 
     try:
-        script_name = Path(script).name
-        quoted_script_name = shlex.quote(script_name)
+        output = run_remote(ssh, stop_command(script))
+        if output.startswith("STOPPED"):
+            logger.info("Stopped %s server", instrument_name)
+            return True
+        if output.startswith("NOT RUNNING"):
+            logger.warning("%s server was not running", instrument_name)
+            return True
 
-        command = f"pkill -f {quoted_script_name}"
-
-        stdin, stdout, stderr = ssh.exec_command(command)
-        error = stderr.read().decode().strip()
-
-        if error:
-            logger.error("Error stopping %s server: %s", instrument_name, error)
-        else:
-            logger.info("Stopped %s server process matching %s", instrument_name, script_name)
-
+        logger.error(
+            "%s server has not stopped. Check its outputs physically. %s",
+            instrument_name,
+            output,
+        )
     except Exception as exc:
         logger.error("Failed to stop %s server: %s", instrument_name, exc)
     finally:
         ssh.close()
         logger.info("SSH connection closed for %s", instrument_name)
+    return False
+
+
+def start_one(instrument_name: str, pi_info: Dict[str, Any]) -> None:
+    """
+    Start one server and tell the operator if that failed.
+    """
+    if not initialize_pi(instrument_name, pi_info):
+        messagebox.showerror(
+            "Server not started",
+            f"{instrument_name} is not confirmed as ready. See {LOG_FILE_PATH}.",
+        )
+
+
+def stop_one(instrument_name: str, pi_info: Dict[str, Any]) -> None:
+    """
+    Stop one server and tell the operator if that failed.
+    """
+    if not stop_pi(instrument_name, pi_info):
+        messagebox.showerror(
+            "Server not stopped",
+            f"{instrument_name} is not confirmed as stopped. Check its pumps, "
+            f"valves, and heaters physically. See {LOG_FILE_PATH}.",
+        )
 
 
 def start_all(pis: Dict[str, Dict[str, Any]]) -> None:
     """
     Start all configured Raspberry Pi server scripts.
     """
+    failed = []
     for instrument_name, pi_info in pis.items():
         logger.info("Initializing %s server...", instrument_name)
-        initialize_pi(instrument_name, pi_info)
-        time.sleep(2)
+        if not initialize_pi(instrument_name, pi_info):
+            failed.append(instrument_name)
 
-    messagebox.showinfo("Info", "All configured servers have been initialized.")
+    if failed:
+        messagebox.showerror(
+            "Servers not started",
+            f"Not confirmed as ready: {', '.join(failed)}. See {LOG_FILE_PATH}.",
+        )
+    else:
+        messagebox.showinfo("Info", "All configured servers are ready.")
 
 
 def create_gui() -> None:
@@ -364,14 +464,14 @@ def create_gui() -> None:
         start_button = ttk.Button(
             button_frame,
             text="Start",
-            command=lambda name=instrument_name, info=pi_info: initialize_pi(name, info),
+            command=lambda name=instrument_name, info=pi_info: start_one(name, info),
         )
         start_button.pack(side="left", padx=(0, 5))
 
         stop_button = ttk.Button(
             button_frame,
             text="Stop",
-            command=lambda name=instrument_name, info=pi_info: stop_pi(name, info),
+            command=lambda name=instrument_name, info=pi_info: stop_one(name, info),
         )
         stop_button.pack(side="left")
 
